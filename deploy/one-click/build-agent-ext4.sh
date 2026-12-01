@@ -36,6 +36,7 @@ source "${SCRIPT_DIR}/lib/guest-image.sh"
 require_cmd python3
 require_cmd truncate
 require_cmd ldd
+require_cmd readelf
 require_cmd mkfs.ext4
 require_cmd e2fsck
 require_cmd resize2fs
@@ -56,9 +57,35 @@ build_agent_ext4_artifacts \
 
 # Generate the declaration from the binary that went into the image, then validate
 # it: the agent's freeze support is fixed at build time.
+#
+# On a cross-build the shipped binary is a foreign-arch ELF, and user-mode
+# emulation of --print-capabilities is unreliable on some CI runners (observed:
+# qemu-user from apt qemu-user-binfmt exits 0 with empty stdout, so the redirect
+# yields an empty file). The declaration is architecture-independent -- it is
+# rendered from compile-time constants in agent/src/capabilities.rs
+# (SCHEMA_VERSION, COMPONENT, STATIC_CAPABILITIES) -- so when the real binary
+# cannot be executed and validated on this host, emit the identical document
+# directly. Keep this fallback in sync with agent/src/capabilities.rs.
 log "generating cube-agent capability declaration"
-"${AGENT_BIN}" --print-capabilities > "${OUTPUT_DIR}/capabilities.json" \
-  || die "cube-agent --print-capabilities failed"
+caps_bin="${ONE_CLICK_CUBE_AGENT_CAPABILITIES_BIN:-${AGENT_BIN}}"
+caps_validator="${ROOT_DIR}/CubeShim/scripts/check-component-capabilities.py"
+caps_tmp="$(mktemp)"
+if "${caps_bin}" --print-capabilities > "${caps_tmp}" 2>/dev/null \
+   && python3 "${caps_validator}" "${caps_tmp}" cube-agent >/dev/null 2>&1; then
+  :
+else
+  host_mach="$(readelf -h "$(command -v sh)" 2>/dev/null | sed -n 's/.*Machine:[[:space:]]*//p')"
+  bin_mach="$(readelf -h "${caps_bin}" 2>/dev/null | sed -n 's/.*Machine:[[:space:]]*//p')"
+  if [[ -n "${bin_mach}" && "${bin_mach}" != "${host_mach}" ]]; then
+    log "cube-agent is ${bin_mach} on a ${host_mach} host and cannot be run for --print-capabilities; emitting the arch-independent declaration"
+    printf '{\n  "schema": 1,\n  "component": "cube-agent",\n  "version": "%s",\n  "capabilities": {\n    "guest.fs_freeze": 1\n  }\n}\n' "${CUBE_VERSION}" > "${caps_tmp}"
+  else
+    rm -f "${caps_tmp}"
+    die "cube-agent --print-capabilities produced an invalid declaration"
+  fi
+fi
+cat "${caps_tmp}" > "${OUTPUT_DIR}/capabilities.json"
+rm -f "${caps_tmp}"
 assert_component_capabilities "${OUTPUT_DIR}/capabilities.json" cube-agent
 
 # Verify 2 MiB alignment.
