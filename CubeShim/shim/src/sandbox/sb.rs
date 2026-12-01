@@ -15,7 +15,9 @@ use containerd_shim::protos::events::task::TaskOOM;
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use cube_hypervisor::config::RestoreConfig;
-use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig};
+use cube_hypervisor::vm_config::{
+    ConsoleConfig, ConsoleOutputMode, DeviceConfig, FsConfig, IvshmemConfig,
+};
 use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
@@ -195,7 +197,16 @@ impl SandBox {
             client: None,
             spec: Spec::default(),
             conf: config::Config::default(),
-            ctx: context::with_timeout(1000 * 1000 * 1000 * 3),
+            // Agent ttrpc context timeout. This bounds every agent call made
+            // with self.ctx, including reset_guest()'s SetGuestDateTime/ReseedRandomDev
+            // which are the FIRST calls after an app-snapshot VM restore. On a
+            // just-resumed guest the agent needs a moment to service the vsock
+            // request again, and under emulation (riscv64 TCG, nested KVM) that
+            // routinely exceeds the old 3s, surfacing as
+            // "reset guest time failed: ttrpc err: Receive packet timeout". 30s
+            // still fails fast on a genuinely dead agent while tolerating a slow
+            // post-restore resume.
+            ctx: context::with_timeout(1000 * 1000 * 1000 * 30),
             ch: Some(Arc::new(Mutex::new(ch))),
             containers: Arc::new(Mutex::new(HashMap::new())),
             log,
@@ -541,14 +552,29 @@ impl SandBox {
             if p.placeholder {
                 continue;
             }
-            //let dev_path = p.guest_device_path(i);
-            //let g_mount_point = p.guest_mount_point(i);
+            // Mount the business pmem read-only with dax on every arch,
+            // matching guest-init's /run/support mount. riscv64 dax needs
+            // FS_DAX + ZONE_DEVICE in the guest kernel; both supported kernels
+            // provide them, via different mechanisms:
+            //   - XuanTie ali6000 6.6.y backports the old pte_devmap path
+            //     (ARCH_HAS_PTE_DEVMAP=y); dax snapshot validated there.
+            //   - Mainline 7.2 dropped pte_devmap and drives dax through the
+            //     folio path, but its dax_disassociate_entry() derived a folio
+            //     before the zero/empty guard, so a zero entry hit
+            //     pfn_to_page(0) -> vmemmap[0], unmapped on riscv (RAM starts at
+            //     0x40000000) and crashed guest init. Fixed out-of-tree by
+            //     configs/patches/riscv64-dax-zeropage-folio.patch; dax restore
+            //     validated on 7.2 with that patch.
+            // The old no-dax fallback wrongly assumed mainline riscv 6.6 and
+            // left dax unused on kernels that do support it, so it is removed.
+            let pmem_options = vec!["ro".to_string(), "dax".to_string()];
+
             let ps = agent::Storage {
                 driver: Pmem::driver(),
                 source: Pmem::guest_device_path(i as u32),
                 fstype: p.fs_type.clone(),
                 mount_point: Pmem::guest_mount_point(i as u32),
-                options: vec!["ro".to_string(), "dax".to_string()].into(),
+                options: pmem_options.into(),
                 ..Default::default()
             };
 
@@ -684,7 +710,15 @@ impl SandBox {
                     req.cube_preserve_mem_m = self.conf.vm_res.preserve_memory as u32;
                 }
 
-                ctx.timeout_nano = 25 * 1000 * 1000 * 1000;
+                // Nested TCG (riscv64 emulated testbed) can exceed the normal 25s
+                // agent create-sandbox budget; allow an env override.
+                let create_sandbox_secs =
+                    std::env::var("CUBE_AGENT_CREATE_SANDBOX_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|v| *v > 0)
+                        .unwrap_or(25);
+                ctx.timeout_nano = create_sandbox_secs as i64 * 1000 * 1000 * 1000;
                 if self.app_snapshot_create() {
                     req.start_mode = protoc::agent::StartMode::SNAPSHOT;
                 }
@@ -946,16 +980,45 @@ impl SandBox {
             vc.add_fs(fs);
         }
         if self.conf.app_snapshot_create {
-            vc.set_memory(self.conf.vm_res.memory, true);
+            // CUBE_DISABLE_VM_DIRTY_LOG: CI escape hatch. KVM dirty logging
+            // for the L2 guest runs on the L1 kernel, and under nested KVM on
+            // TCG it has repeatedly stalled the L2 outright (control-plane
+            // lane runs 39699478142/39709978005); the integration lane, which
+            // does not set dirty_log, boots the same guest reliably.
+            let dirty_log = std::env::var_os("CUBE_DISABLE_VM_DIRTY_LOG").is_none();
+            vc.set_memory(self.conf.vm_res.memory, dirty_log);
         }
 
-        if self.debug {
+        // CUBE_GUEST_CONSOLE_DIR redirects guest serial/virtio-console output
+        // to per-sandbox files; the default Tty target is the shim's stdout,
+        // which containerd discards, leaving guest-side boot hangs invisible.
+        let console_dir = std::env::var_os("CUBE_GUEST_CONSOLE_DIR").filter(|d| !d.is_empty());
+        if let Some(dir) = console_dir {
+            let dir = PathBuf::from(dir);
+            vc.serial = ConsoleConfig {
+                mode: ConsoleOutputMode::File,
+                file: Some(dir.join(format!("serial-{}.log", self.id))),
+                ..Default::default()
+            };
+            vc.console = ConsoleConfig {
+                mode: ConsoleOutputMode::File,
+                file: Some(dir.join(format!("console-{}.log", self.id))),
+                ..Default::default()
+            };
+        }
+
+        if self.debug || std::env::var_os("CUBE_GUEST_DEBUG").is_some() {
             vc.add_cmdline("agent.log=debug".to_string());
         } else {
             vc.add_cmdline("quiet".to_string());
         }
-        vc.add_cmdline("highres=off".to_string());
-        vc.add_cmdline("clocksource=kvm-clock".to_string());
+        // highres=off / clocksource=kvm-clock are x86_64-only (kvm-clock does
+        // not exist on riscv64/aarch64).
+        #[cfg(target_arch = "x86_64")]
+        {
+            vc.add_cmdline("highres=off".to_string());
+            vc.add_cmdline("clocksource=kvm-clock".to_string());
+        }
         if !self.is_legacy_cgroup_mode() {
             vc.add_cmdline("agent.unified_cgroup_hierarchy=true".to_string());
         }
@@ -1039,6 +1102,9 @@ impl SandBox {
     }
 
     fn by_snapshot(&self) -> bool {
+        // riscv64 vAIA state migration is now implemented (0008 register list,
+        // 0009 AIA save/restore, 0010 disarmed-timer skip are all ported), so
+        // riscv64 uses the same restore-from-snapshot decision as other arches.
         let anno = self.spec.annotations().as_ref().unwrap();
         if anno.contains_key(config::ANNO_SNAPSHOT_DISABLE) {
             return false;
@@ -1114,9 +1180,17 @@ impl SandBox {
 
     async fn wait_vsock_ready(ch: &CH::CubeHypervisor, log: &Log) -> CResult<()> {
         let start = Instant::now();
-        let ev = ch
-            .wait_notify(Duration::from_nanos(1000 * 1000 * 1000 * 10 as u64))
-            .await?;
+        // Nested/emulated (TCG) CI hosts intermittently stall the guest outright
+        // (observed: zero progress for 900s in a boot that otherwise takes
+        // ~20-60s), so CI may stretch this window via CUBE_VM_BOOT_TIMEOUT_SECS.
+        // wait_notify returns as soon as the event arrives; the value is only an
+        // upper bound, so the larger default does not slow healthy boots.
+        let boot_secs = std::env::var("CUBE_VM_BOOT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(300);
+        let ev = ch.wait_notify(Duration::from_secs(boot_secs)).await?;
 
         if CH::NotifyEvent::VsockServerReady != ev {
             return Err(format!(
@@ -1126,7 +1200,12 @@ impl SandBox {
             ));
         }
         let duration = start.elapsed().as_millis();
-        infof!(log, "vm ready, vsock is listening, cost:{}", duration);
+        infof!(
+            log,
+            "vm ready, vsock is listening, cost:{} (timeout {}s)",
+            duration,
+            boot_secs
+        );
         Ok(())
     }
 
@@ -2611,14 +2690,16 @@ mod tests {
             .cmdlines
             .contains(&"another.param=foo".to_string()));
 
-        let mut set_expect: HashSet<String> = vec![
-            "highres=off",
-            "clocksource=kvm-clock",
-            "agent.unified_cgroup_hierarchy=true",
-        ]
-        .into_iter()
-        .map(|s| s.to_string())
-        .collect();
+        let mut set_expect: HashSet<String> = vec!["agent.unified_cgroup_hierarchy=true"]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        // highres/clocksource=kvm-clock are only added on x86_64 (see prepare_resource).
+        #[cfg(target_arch = "x86_64")]
+        {
+            set_expect.insert("highres=off".to_string());
+            set_expect.insert("clocksource=kvm-clock".to_string());
+        }
         let set_unexpect: HashSet<String> = vec!["clocksource=tsc", "tsc=reliable"]
             .into_iter()
             .map(|s| s.to_string())

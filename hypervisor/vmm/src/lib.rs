@@ -66,6 +66,7 @@ use vmm_sys_util::signal::unblock_signal;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 use vmm_sys_util::terminal::Terminal;
 
+#[cfg(not(target_arch = "riscv64"))]
 mod acpi;
 pub mod api;
 mod clone3;
@@ -708,6 +709,9 @@ impl Vmm {
         &mut self,
         snapshot_config: &SnapshotConfig,
     ) -> result::Result<(), VmError> {
+        // riscv64 vAIA state migration is implemented (0008 register list,
+        // 0009 AIA save/restore, 0010 disarmed-timer skip), so pause-to-snapshot
+        // is no longer gated off on riscv64.
         self.vm_pause()?;
         self.vm_snapshot(snapshot_config)?;
         // Stop phase, before the reply: the baseline teardown runs here
@@ -772,6 +776,8 @@ impl Vmm {
             let vm_config = self.vm_config.as_ref().ok_or(VmError::VmNotRunning)?;
             return write_vm_config_only(snapshot_config, vm_config).map_err(VmError::SnapshotSend);
         }
+        // riscv64 vAIA state migration is implemented (0009): the AIA device is
+        // part of the device_tree snapshot, so vm.snapshot()/send() work here too.
         if let Some(ref mut vm) = self.vm {
             vm.snapshot()
                 .map_err(VmError::Snapshot)
@@ -785,6 +791,8 @@ impl Vmm {
     }
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> result::Result<(), VmError> {
+        // riscv64 vAIA state migration is implemented (0009 + device_manager
+        // restore_vaia), so restore is no longer gated off on riscv64.
         if self.vm.is_some() || self.vm_config.is_some() {
             return Err(VmError::VmAlreadyCreated);
         }
@@ -1527,6 +1535,11 @@ impl Vmm {
         &mut self,
         receive_data_migration: VmReceiveMigrationData,
     ) -> result::Result<(), MigratableError> {
+        #[cfg(target_arch = "riscv64")]
+        return Err(MigratableError::MigrateReceive(anyhow!(
+            "RISC-V live migration requires vAIA state migration"
+        )));
+
         info!(
             "Receiving migration: receiver_url = {}",
             receive_data_migration.receiver_url
@@ -1851,6 +1864,11 @@ impl Vmm {
         &mut self,
         send_data_migration: VmSendMigrationData,
     ) -> result::Result<(), MigratableError> {
+        #[cfg(target_arch = "riscv64")]
+        return Err(MigratableError::MigrateSend(anyhow!(
+            "RISC-V live migration requires vAIA state migration"
+        )));
+
         info!(
             "Sending migration: destination_url = {}, local = {}",
             send_data_migration.destination_url, send_data_migration.local
@@ -2509,6 +2527,26 @@ mod unit_tests {
             sys_ctrl: false,
             ivshmem: None,
         })
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn test_riscv64_live_migration_rejected() {
+        let mut vmm = create_dummy_vmm();
+
+        assert!(matches!(
+            vmm.vm_receive_migration(VmReceiveMigrationData {
+                receiver_url: "unix:/tmp/cube-riscv64-migration-test".to_string(),
+            }),
+            Err(MigratableError::MigrateReceive(_))
+        ));
+        assert!(matches!(
+            vmm.vm_send_migration(VmSendMigrationData {
+                destination_url: "unix:/tmp/cube-riscv64-migration-test".to_string(),
+                local: false,
+            }),
+            Err(MigratableError::MigrateSend(_))
+        ));
     }
 
     #[test]

@@ -17,13 +17,24 @@ pub use crate::aarch64::{
 };
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::gic::{Vgic, VgicConfig};
+#[cfg(target_arch = "riscv64")]
+use crate::arch::riscv64::aia::{Vaia, VaiaConfig};
 use crate::cpu;
 use crate::hypervisor;
+#[cfg(target_arch = "riscv64")]
+use crate::riscv64::aia::KvmAiaImsics;
+#[cfg(target_arch = "riscv64")]
+pub use crate::riscv64::{
+    aia::AiaImsicsState as AiaState, aia::AiaSnapshotConfig, check_required_kvm_extensions,
+    is_non_core_register, VcpuKvmState,
+};
 use crate::vec_with_array_field;
 use crate::vm::{self, InterruptSourceConfig, VmOps};
 use crate::HypervisorType;
 #[cfg(target_arch = "aarch64")]
 use crate::{arm64_core_reg_id, offset__of};
+#[cfg(target_arch = "riscv64")]
+use crate::{offset_of, riscv64_reg_id};
 use kvm_ioctls::{NoDatamatch, VcpuFd, VmFd};
 use std::any::Any;
 use std::collections::HashMap;
@@ -56,7 +67,7 @@ use crate::{
     USER_MEMORY_REGION_LOG_DIRTY, USER_MEMORY_REGION_READ, USER_MEMORY_REGION_WRITE,
 };
 #[cfg(target_arch = "aarch64")]
-use aarch64::{RegList, Register, StandardRegisters};
+use aarch64::Register;
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::{
     kvm_enable_cap, kvm_msr_entry, MsrList, KVM_CAP_HYPERV_SYNIC, KVM_CAP_SPLIT_IRQCHIP,
@@ -69,9 +80,19 @@ pub use x86_64::{CpuId, ExtendedControlRegisters, MsrEntries, VcpuKvmState};
 // aarch64 dependencies
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+// riscv64 dependencies
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+use crate::{RegList, StandardRegisters};
 pub use kvm_bindings;
 #[cfg(feature = "tdx")]
 pub use kvm_bindings::kvm_run__bindgen_ty_1;
+///
+/// Export generically-named wrappers of kvm-bindings for Unix-based platforms
+///
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use kvm_bindings::kvm_vcpu_events as VcpuEvents;
 pub use kvm_bindings::{
     kvm_clock_data, kvm_create_device, kvm_device_type_KVM_DEV_TYPE_VFIO, kvm_guest_debug,
     kvm_irq_routing, kvm_irq_routing_entry, kvm_irqfd, kvm_mp_state, kvm_userspace_memory_region,
@@ -85,24 +106,103 @@ use kvm_bindings::{
     KVM_REG_ARM64_SYSREG_OP0_MASK, KVM_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP2_MASK,
     KVM_REG_ARM_CORE, KVM_REG_SIZE_U128, KVM_REG_SIZE_U32, KVM_REG_SIZE_U64,
 };
+#[cfg(target_arch = "riscv64")]
+use kvm_bindings::{kvm_riscv_core, user_regs_struct, KVM_REG_RISCV_CORE};
 pub use kvm_ioctls;
 pub use kvm_ioctls::{Cap, Kvm};
 #[cfg(target_arch = "aarch64")]
 use std::mem;
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
+#[cfg(target_arch = "riscv64")]
+use vmm_sys_util::ioctl::ioctl_with_mut_ref;
 #[cfg(feature = "tdx")]
 use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_ioc_nr, ioctl_iowr_nr};
-///
-/// Export generically-named wrappers of kvm-bindings for Unix-based platforms
-///
+// `ioctl_iowr_nr!` expands to a call to `ioctl_ioc_nr!`, so both macros must be
+// in scope to declare KVM_GET_REG_LIST for the riscv64 register-list probe.
+#[cfg(target_arch = "riscv64")]
+use log::{error, warn};
+#[cfg(target_arch = "riscv64")]
+use vmm_sys_util::{ioctl_ioc_nr, ioctl_iowr_nr};
 pub use {
     kvm_bindings::kvm_create_device as CreateDevice, kvm_bindings::kvm_device_attr as DeviceAttr,
-    kvm_bindings::kvm_run, kvm_bindings::kvm_vcpu_events as VcpuEvents, kvm_ioctls::VcpuExit,
+    kvm_bindings::kvm_run, kvm_ioctls::VcpuExit,
 };
 
 #[cfg(target_arch = "x86_64")]
 const KVM_CAP_SGX_ATTRIBUTE: u32 = 196;
+
+// Zkr `seed` CSR. kvm-bindings exposes neither the CSR number nor the OPST
+// encoding, because both come from the kernel's asm/csr.h rather than from
+// kvm.h. KVM emulates no Zkr CSR in the kernel: `seed_csr_rmw()` exits to user
+// space whenever Zkr is in the vCPU ISA, and the VMM writes the value the guest
+// reads back into `kvm_run::riscv_csr::ret_value`. Only ES16 and DEAD are ever
+// produced here -- the host entropy source either yields 16 bits or it does
+// not, and DEAD rather than WAIT is the failure code so a guest that cannot get
+// entropy stops instead of spinning through its retry budget.
+#[cfg(target_arch = "riscv64")]
+const CSR_SEED: u64 = 0x015;
+#[cfg(target_arch = "riscv64")]
+const SEED_OPST_ES16: u64 = 0b10 << 30;
+#[cfg(target_arch = "riscv64")]
+const SEED_OPST_DEAD: u64 = 0b11 << 30;
+
+// kvm-bindings does not export the KVM_GET_REG_LIST ioctl number, and the
+// `kvm_bindings::RegList` FAM wrapper caps its entry count at
+// RISCV64_REGS_MAX (200), which a rv64GC guest already exceeds (244 on the
+// host this was measured on). Declare the ioctl here and issue it directly so
+// the register list can be sized from KVM -- see `riscv_reg_list()`.
+#[cfg(target_arch = "riscv64")]
+ioctl_iowr_nr!(
+    KVM_GET_REG_LIST,
+    kvm_bindings::KVMIO,
+    0xb0,
+    kvm_bindings::kvm_reg_list
+);
+
+#[cfg(target_arch = "riscv64")]
+/// Fetch every register id the kernel exposes for `fd`.
+///
+/// `kvm_bindings::RegList` cannot be used here: its FAM wrapper caps the entry
+/// count at `RISCV64_REGS_MAX` (200), which a rv64GC guest already exceeds, so
+/// `RegList::new()` refuses to allocate a buffer big enough for the answer KVM
+/// gives. Issue `KVM_GET_REG_LIST` directly instead.
+///
+/// The kernel writes the true count back before it returns `E2BIG`, so probing
+/// with `n = 0` sizes the buffer exactly. That is the two-step sequence
+/// `tools/testing/selftests/kvm/lib/kvm_util.c` uses.
+fn riscv_reg_list(fd: &VcpuFd) -> cpu::Result<Vec<u64>> {
+    let mut n = 0_u64;
+    // SAFETY: FFI call; the kernel reads `n` and overwrites it with the count
+    // of registers this vCPU exposes.
+    let ret = unsafe { ioctl_with_mut_ref(fd, KVM_GET_REG_LIST(), &mut n) };
+    if ret == 0 {
+        return Ok(Vec::new());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::E2BIG) {
+        return Err(cpu::HypervisorCpuError::GetRegList(err.into()));
+    }
+
+    // `kvm_reg_list` is `{ u64 n; u64 reg[]; }`, so a `Vec<u64>` carrying `n`
+    // in its first element is layout-compatible with it and can back the
+    // flexible array the kernel writes into.
+    let mut buf = vec![0_u64; n as usize + 1];
+    buf[0] = n;
+    // SAFETY: FFI call; `buf` holds `n + 1` contiguous u64s, which is the
+    // `kvm_reg_list` header plus room for the `n` ids just asked for.
+    let ret = unsafe { ioctl_with_mut_ref(fd, KVM_GET_REG_LIST(), &mut buf[0]) };
+    if ret < 0 {
+        return Err(cpu::HypervisorCpuError::GetRegList(
+            std::io::Error::last_os_error().into(),
+        ));
+    }
+
+    // KVM answers E2BIG rather than overrunning the buffer when the count grew,
+    // so reaching here means `buf[0] <= n`.
+    buf.truncate(buf[0] as usize + 1);
+    Ok(buf.split_off(1))
+}
 
 #[cfg(feature = "tdx")]
 const KVM_EXIT_TDX: u32 = 35;
@@ -330,6 +430,42 @@ impl From<ClockData> for kvm_clock_data {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+impl From<kvm_bindings::kvm_riscv_core> for crate::StandardRegisters {
+    fn from(state: kvm_bindings::kvm_riscv_core) -> Self {
+        crate::StandardRegisters::Kvm(state)
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl From<crate::StandardRegisters> for kvm_bindings::kvm_riscv_core {
+    fn from(state: crate::StandardRegisters) -> Self {
+        match state {
+            crate::StandardRegisters::Kvm(state) => state,
+            #[allow(unreachable_patterns)]
+            _ => panic!("StandardRegisters are not valid"),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl From<kvm_bindings::kvm_regs> for crate::StandardRegisters {
+    fn from(state: kvm_bindings::kvm_regs) -> Self {
+        crate::StandardRegisters::Kvm(state)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl From<crate::StandardRegisters> for kvm_bindings::kvm_regs {
+    fn from(state: crate::StandardRegisters) -> Self {
+        match state {
+            crate::StandardRegisters::Kvm(state) => state,
+            #[allow(unreachable_patterns)]
+            _ => panic!("StandardRegisters are not valid"),
+        }
+    }
+}
+
 impl From<kvm_irq_routing_entry> for IrqRoutingEntry {
     fn from(s: kvm_irq_routing_entry) -> Self {
         IrqRoutingEntry::Kvm(s)
@@ -409,6 +545,7 @@ impl vm::Vm for KvmVm {
             .set_tss_address(offset)
             .map_err(|e| vm::HypervisorVmError::SetTssAddress(e.into()))
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     ///
     /// Creates an in-kernel interrupt controller.
     ///
@@ -445,6 +582,35 @@ impl vm::Vm for KvmVm {
             .fd
             .create_vcpu(id as u64)
             .map_err(|e| vm::HypervisorVmError::CreateVcpu(e.into()))?;
+
+        // KVM ships the SBI debug console with `.default_disabled = true`
+        // (arch/riscv/kvm/vcpu_sbi_replace.c), and `kvm_vcpu_sbi_find_ext()`
+        // only hands out a handler for an extension whose status is ENABLED.
+        // Left alone, the guest's base-extension probe reports DBCN as absent
+        // and a DBCN ecall is answered SBI_ERR_NOT_SUPPORTED in the kernel, so
+        // neither produces an exit the VMM could handle. Enable it through the
+        // SBI-extension one-reg interface. The register value is an enable
+        // flag: riscv_vcpu_set_sbi_ext_single() stores `reg_val ? ENABLED :
+        // DISABLED`. KVM's DBCN handler then forwards every console call to
+        // user space unconditionally, which is the KVM_EXIT_RISCV_SBI arm vmm
+        // routes to the Serial device.
+        //
+        // The kernel refuses this with EBUSY once the vCPU has run, so it
+        // belongs here in create_vcpu rather than in a later setup step.
+        // Failure is not fatal: a kernel older than the one-reg interface
+        // answers ENOENT, and the guest simply keeps the console it has.
+        #[cfg(target_arch = "riscv64")]
+        {
+            let dbcn_enable = 1u64;
+            let dbcn_id = kvm_bindings::KVM_REG_RISCV as u64
+                | u64::from(kvm_bindings::KVM_REG_SIZE_U64)
+                | u64::from(kvm_bindings::KVM_REG_RISCV_SBI_EXT)
+                | u64::from(kvm_bindings::KVM_RISCV_SBI_EXT_ID_KVM_RISCV_SBI_EXT_DBCN);
+            if let Err(e) = fd.set_one_reg(dbcn_id, &dbcn_enable.to_le_bytes()) {
+                warn!("Failed to enable RISC-V SBI DBCN for vCPU {id}: {e}");
+            }
+        }
+
         let vcpu = KvmVcpu {
             fd: Arc::new(Mutex::new(fd)),
             #[cfg(target_arch = "x86_64")]
@@ -463,6 +629,15 @@ impl vm::Vm for KvmVm {
         let gic_device = KvmGicV3Its::new(self, config)
             .map_err(|e| vm::HypervisorVmError::CreateVgic(anyhow!("Vgic error {:?}", e)))?;
         Ok(Arc::new(Mutex::new(gic_device)))
+    }
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Creates a virtual AIA device.
+    ///
+    fn create_vaia(&self, config: VaiaConfig) -> vm::Result<Arc<Mutex<dyn Vaia>>> {
+        let aia_device = KvmAiaImsics::new(self, config)
+            .map_err(|e| vm::HypervisorVmError::CreateVaia(anyhow!("Vaia error {:?}", e)))?;
+        Ok(Arc::new(Mutex::new(aia_device)))
     }
     ///
     /// Registers an event to be signaled whenever a certain address is written to.
@@ -584,6 +759,16 @@ impl vm::Vm for KvmVm {
         self.fd
             .set_gsi_routing(&irq_routing[0])
             .map_err(|e| vm::HypervisorVmError::SetGsiRouting(e.into()))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Sets the level of the interrupt controller input for `irq`.
+    ///
+    fn set_irq_line(&self, irq: u32, level: bool) -> vm::Result<()> {
+        self.fd
+            .set_irq_line(irq, level)
+            .map_err(|e| vm::HypervisorVmError::SetIrqLine(e.into()))
     }
     ///
     /// Creates a memory region structure that can be used with {create/remove}_user_memory_region
@@ -1046,7 +1231,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             }))
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             Ok(Arc::new(KvmVm {
                 fd: vm_fd,
@@ -1127,6 +1312,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
         Ok(data)
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     ///
     /// Get the number of supported hardware breakpoints
     ///
@@ -1181,7 +1367,7 @@ impl cpu::Vcpu for KvmVcpu {
     ///
     #[cfg(target_arch = "aarch64")]
     fn get_regs(&self) -> cpu::Result<StandardRegisters> {
-        let mut state: StandardRegisters = kvm_regs::default();
+        let mut state: kvm_regs = kvm_regs::default();
         let mut off = offset__of!(user_pt_regs, regs);
         // There are 31 user_pt_regs:
         // https://elixir.free-electrons.com/linux/v4.14.174/source/arch/arm64/include/uapi/asm/ptrace.h#L72
@@ -1296,7 +1482,7 @@ impl cpu::Vcpu for KvmVcpu {
             .get_one_reg(arm64_core_reg_id!(KVM_REG_SIZE_U32, off), &mut bytes)
             .map_err(|e| cpu::HypervisorCpuError::GetCoreRegister(e.into()))?;
         state.fp_regs.fpcr = u32::from_le_bytes(bytes);
-        Ok(state)
+        Ok(state.into())
     }
     #[cfg(target_arch = "x86_64")]
     ///
@@ -1320,6 +1506,7 @@ impl cpu::Vcpu for KvmVcpu {
     fn set_regs(&self, state: &StandardRegisters) -> cpu::Result<()> {
         // The function follows the exact identical order from `state`. Look there
         // for some additional info on registers.
+        let StandardRegisters::Kvm(state) = state;
         let mut off = offset__of!(user_pt_regs, regs);
         for i in 0..31 {
             self.fd
@@ -1428,6 +1615,659 @@ impl cpu::Vcpu for KvmVcpu {
                 &state.fp_regs.fpcr.to_le_bytes(),
             )
             .map_err(|e| cpu::HypervisorCpuError::SetCoreRegister(e.into()))?;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Returns the RISC-V vCPU core registers.
+    /// The `KVM_GET_REGS` ioctl is not available on RISC-V 64-bit,
+    /// `KVM_GET_ONE_REG` is used to get registers one by one.
+    ///
+    fn get_regs(&self) -> cpu::Result<StandardRegisters> {
+        let mut state = kvm_riscv_core::default();
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, pc);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.pc = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, ra);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.ra = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, sp);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.sp = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, gp);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.gp = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, tp);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.tp = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t0);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t0 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t1);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t1 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t2);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t2 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s0);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s0 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s1);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s1 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a0);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a0 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a1);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a1 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a2);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a2 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a3);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a3 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a4);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a4 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a5);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a5 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a6);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a6 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a7);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.a7 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s2);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s2 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s3);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s3 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s4);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s4 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s5);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s5 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s6);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s6 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s7);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s7 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s8);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s8 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s9);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s9 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s10);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s10 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s11);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.s11 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t3);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t3 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t4);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t4 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t5);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t5 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t6);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.regs.t6 = u64::from_le_bytes(bytes);
+
+        let off = offset_of!(kvm_riscv_core, mode);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(KVM_REG_RISCV_CORE, off), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetRiscvCoreRegister(e.into()))?;
+        state.mode = u64::from_le_bytes(bytes);
+
+        Ok(state.into())
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Sets the RISC-V vCPU core registers.
+    /// The `KVM_SET_REGS` ioctl is not available on RISC-V 64-bit,
+    /// `KVM_SET_ONE_REG` is used to set registers one by one.
+    ///
+    fn set_regs(&self, state: &StandardRegisters) -> cpu::Result<()> {
+        // The function follows the exact identical order from `state`. Look there
+        // for some additional info on registers.
+        let kvm_regs_state: kvm_riscv_core = (*state).into();
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, pc);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.pc.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, ra);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.ra.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, sp);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.sp.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, gp);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.gp.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, tp);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.tp.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t0);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t0.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t1);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t1.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t2);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t2.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s0);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s0.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s1);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s1.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a0);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a0.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a1);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a1.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a2);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a2.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a3);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a3.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a4);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a4.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a5);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a5.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a6);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a6.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, a7);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.a7.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s2);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s2.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s3);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s3.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s4);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s4.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s5);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s5.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s6);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s6.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s7);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s7.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s8);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s8.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s9);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s9.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s10);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s10.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, s11);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.s11.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t3);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t3.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t4);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t4.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t5);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t5.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, regs, user_regs_struct, t6);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.regs.t6.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        let off = offset_of!(kvm_riscv_core, mode);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, off),
+                &kvm_regs_state.mode.to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
         Ok(())
     }
 
@@ -1640,7 +2480,20 @@ impl cpu::Vcpu for KvmVcpu {
     /// Triggers the running of the current virtual CPU returning an exit reason.
     ///
     fn run(&self) -> std::result::Result<cpu::VmExit, cpu::HypervisorCpuError> {
-        match self.fd.lock().unwrap().run() {
+        let mut vcpu_fd = self.fd.lock().unwrap();
+        // On riscv64 the forwarded SBI and CSR exits carry their payload only in
+        // the mmap'd kvm_run page. Take a raw pointer to it before run(): the
+        // VcpuExit that run() returns borrows the fd for the whole match, so an
+        // arm cannot otherwise reach the page through the fd.
+        // NB: explicit `as *mut kvm_run` instead of `&raw mut` -- the pinned
+        // hypervisor toolchain (1.77.2) predates raw-ref syntax (stabilized in
+        // 1.82), and cfg-gated code is still parsed on every arch. The pointee
+        // type must be named: `as *mut _` does not inherit it from the
+        // reference and fails to infer (E0282).
+        #[cfg(target_arch = "riscv64")]
+        let krun = vcpu_fd.get_kvm_run() as *mut kvm_run;
+
+        match vcpu_fd.run() {
             Ok(run) => match run {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
@@ -1669,11 +2522,11 @@ impl cpu::Vcpu for KvmVcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::Shutdown | VcpuExit::Hlt => Ok(cpu::VmExit::Reset),
 
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
                 VcpuExit::SystemEvent(event_type, flags) => {
                     use kvm_bindings::{KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
-                    // On Aarch64, when the VM is shutdown, run() returns
-                    // VcpuExit::SystemEvent with reason KVM_SYSTEM_EVENT_SHUTDOWN
+                    // A guest shutdown or reboot surfaces as VcpuExit::SystemEvent:
+                    // PSCI on aarch64, the SBI SRST extension on riscv64.
                     if event_type == KVM_SYSTEM_EVENT_RESET {
                         Ok(cpu::VmExit::Reset)
                     } else if event_type == KVM_SYSTEM_EVENT_SHUTDOWN {
@@ -1712,6 +2565,71 @@ impl cpu::Vcpu for KvmVcpu {
                 VcpuExit::Unsupported(KVM_EXIT_TDX) => Ok(cpu::VmExit::Tdx),
                 VcpuExit::Debug(_) => Ok(cpu::VmExit::Debug),
 
+                // KVM forwards the SBI calls it cannot service itself (the
+                // debug console, the legacy v0.1 console, and probes of
+                // experimental/vendor extensions) to user space as
+                // KVM_EXIT_RISCV_SBI. kvm-ioctls has no variant for it, so it
+                // arrives as Unsupported(35); the payload lives in the kvm_run
+                // page captured above. The dispatch itself lives in vmm because
+                // the console writes are routed to the serial device on the
+                // MMIO bus, whose address hypervisor cannot know.
+                #[cfg(target_arch = "riscv64")]
+                VcpuExit::Unsupported(kvm_bindings::KVM_EXIT_RISCV_SBI) => {
+                    // SAFETY: `krun` is the kvm_run page kvm-ioctls mmap'd for
+                    // this vCPU fd; it stays mapped for the fd's lifetime and
+                    // this vCPU's thread is the only accessor.
+                    let sbi = unsafe { &(*krun).__bindgen_anon_1.riscv_sbi };
+
+                    Ok(cpu::VmExit::RiscvSbi(cpu::RiscvSbiExitDetails {
+                        extension_id: sbi.extension_id,
+                        function_id: sbi.function_id,
+                        args: sbi.args,
+                    }))
+                }
+
+                // KVM emulates no Zkr CSR in the kernel: a guest access to the
+                // `seed` register exits to user space as KVM_EXIT_RISCV_CSR
+                // (Unsupported(36)). Fill in ret_value with 16 bits of host
+                // entropy tagged ES16, or DEAD if the entropy source fails, and
+                // re-enter KVM_RUN, which installs the value into rd and
+                // advances sepc. Any other CSR number stays a hard error.
+                #[cfg(target_arch = "riscv64")]
+                VcpuExit::Unsupported(kvm_bindings::KVM_EXIT_RISCV_CSR) => {
+                    // SAFETY: `krun` is the kvm_run page for this vCPU fd, and
+                    // this vCPU's thread is the only accessor.
+                    let csr = unsafe { &mut (*krun).__bindgen_anon_1.riscv_csr };
+
+                    if csr.csr_num != CSR_SEED {
+                        return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "Unexpected CSR exit on vcpu run: csr_num={:#x}",
+                            csr.csr_num
+                        )));
+                    }
+
+                    // `new_value` and `write_mask` are deliberately unused: a
+                    // `seed` access is a request for entropy, and the value the
+                    // guest reads back is the fresh OPST-tagged sample rather
+                    // than any prior CSR contents.
+                    let mut entropy = [0u8; 2];
+                    // The fork builds against getrandom 0.2 only transitively;
+                    // call the getrandom(2) syscall through libc (already a
+                    // dependency) so this adds no crate to Cargo.lock.
+                    let ret = unsafe {
+                        libc::getrandom(entropy.as_mut_ptr() as *mut libc::c_void, entropy.len(), 0)
+                    };
+                    csr.ret_value = if ret == entropy.len() as libc::ssize_t {
+                        u64::from(u16::from_ne_bytes(entropy)) | SEED_OPST_ES16
+                    } else {
+                        error!(
+                            "Host entropy source failed for the seed CSR: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        SEED_OPST_DEAD
+                    };
+
+                    Ok(cpu::VmExit::Ignore)
+                }
+
                 r => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
                     "Unexpected exit reason on vcpu run: {:?}",
                     r
@@ -1726,6 +2644,22 @@ impl cpu::Vcpu for KvmVcpu {
                 ))),
             },
         }
+    }
+
+    ///
+    /// Set the return values of an SBI call KVM forwarded to user space. KVM
+    /// copies them into the guest's `a0`/`a1` and advances `sepc` when the vCPU
+    /// resumes, so the caller must do neither itself.
+    ///
+    #[cfg(target_arch = "riscv64")]
+    fn set_riscv_sbi_ret(&self, ret0: u64, ret1: u64) {
+        let mut fd = self.fd.lock().unwrap();
+        let kvm_run = fd.get_kvm_run();
+        // SAFETY: accessing a union field in a valid structure
+        let sbi = unsafe { &mut kvm_run.__bindgen_anon_1.riscv_sbi };
+
+        sbi.ret[0] = ret0;
+        sbi.ret[1] = ret1;
     }
     #[cfg(target_arch = "x86_64")]
     ///
@@ -1747,6 +2681,7 @@ impl cpu::Vcpu for KvmVcpu {
     ///
     /// Sets debug registers to set hardware breakpoints and/or enable single step.
     ///
+    #[cfg(not(target_arch = "riscv64"))]
     fn set_guest_debug(
         &self,
         addrs: &[vm_memory::GuestAddress],
@@ -1811,13 +2746,16 @@ impl cpu::Vcpu for KvmVcpu {
     /// Gets a list of the guest registers that are supported for the
     /// KVM_GET_ONE_REG/KVM_SET_ONE_REG calls.
     ///
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     fn get_reg_list(&self, reg_list: &mut RegList) -> cpu::Result<()> {
-        self.fd
-            .lock()
-            .unwrap()
-            .get_reg_list(reg_list)
-            .map_err(|e| cpu::HypervisorCpuError::GetRegList(e.into()))
+        match reg_list {
+            RegList::Kvm(reg_list) => self
+                .fd
+                .lock()
+                .unwrap()
+                .get_reg_list(reg_list)
+                .map_err(|e| cpu::HypervisorCpuError::GetRegList(e.into())),
+        }
     }
     ///
     /// Gets the value of a system register
@@ -1853,6 +2791,36 @@ impl cpu::Vcpu for KvmVcpu {
             .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
         Ok(u64::from_le_bytes(bytes))
     }
+    ///
+    /// Gets the value of a non-core register
+    ///
+    #[cfg(target_arch = "riscv64")]
+    fn get_non_core_reg(&self, reg_type: u32, offset: usize) -> cpu::Result<u64> {
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(riscv64_reg_id!(reg_type, offset), &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetNonCoreRegister(e.into()))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn has_isa_extension(&self, extension: u32) -> cpu::Result<bool> {
+        let id = kvm_bindings::KVM_REG_RISCV as u64
+            | kvm_bindings::KVM_REG_SIZE_U64
+            | u64::from(kvm_bindings::KVM_REG_RISCV_ISA_EXT)
+            | u64::from(kvm_bindings::KVM_REG_RISCV_ISA_SINGLE)
+            | u64::from(extension);
+        let mut bytes = [0_u8; 8];
+        self.fd
+            .lock()
+            .unwrap()
+            .get_one_reg(id, &mut bytes)
+            .map_err(|e| cpu::HypervisorCpuError::GetNonCoreRegister(e.into()))?;
+        Ok(u64::from_le_bytes(bytes) != 0)
+    }
+
     ///
     /// Configure core registers for a given CPU.
     ///
@@ -1910,6 +2878,53 @@ impl cpu::Vcpu for KvmVcpu {
                 )
                 .map_err(|e| cpu::HypervisorCpuError::SetCoreRegister(e.into()))?;
         }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Configure registers for a given RISC-V CPU.
+    ///
+    fn setup_regs(&self, cpu_id: u8, boot_ip: u64, fdt_start: u64) -> cpu::Result<()> {
+        // Setting the A0 () to the hartid of this CPU.
+        let a0 = offset_of!(kvm_riscv_core, regs, user_regs_struct, a0);
+        self.fd
+            .lock()
+            .unwrap()
+            .set_one_reg(
+                riscv64_reg_id!(KVM_REG_RISCV_CORE, a0),
+                &u64::from(cpu_id).to_le_bytes(),
+            )
+            .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+        // Other vCPUs are powered off initially awaiting wakeup.
+        if cpu_id == 0 {
+            // Setting the PC (Processor Counter) to the current program address (kernel address).
+            let pc = offset_of!(kvm_riscv_core, regs, user_regs_struct, pc);
+            self.fd
+                .lock()
+                .unwrap()
+                .set_one_reg(
+                    riscv64_reg_id!(KVM_REG_RISCV_CORE, pc),
+                    &boot_ip.to_le_bytes(),
+                )
+                .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+
+            // Last mandatory thing to set -> the address pointing to the FDT (also called DTB).
+            // "The device tree blob (dtb) must be placed on an 8-byte boundary and must
+            // not exceed 2 megabytes in size." -> https://www.kernel.org/doc/Documentation/arch/riscv/boot.txt.
+            // We are choosing to place it the end of DRAM. See `get_fdt_addr`.
+            let a1 = offset_of!(kvm_riscv_core, regs, user_regs_struct, a1);
+            self.fd
+                .lock()
+                .unwrap()
+                .set_one_reg(
+                    riscv64_reg_id!(KVM_REG_RISCV_CORE, a1),
+                    &fdt_start.to_le_bytes(),
+                )
+                .map_err(|e| cpu::HypervisorCpuError::SetRiscvCoreRegister(e.into()))?;
+        }
+
         Ok(())
     }
 
@@ -2052,13 +3067,13 @@ impl cpu::Vcpu for KvmVcpu {
             ..Default::default()
         };
         // Get core registers
-        state.core_regs = self.get_regs()?;
+        state.core_regs = self.get_regs()?.into();
 
         // Get systerm register
         // Call KVM_GET_REG_LIST to get all registers available to the guest.
         // For ArmV8 there are around 500 registers.
         let mut sys_regs: Vec<Register> = Vec::new();
-        let mut reg_list = RegList::new(500).unwrap();
+        let mut reg_list = kvm_bindings::RegList::new(500).unwrap();
         self.fd
             .lock()
             .unwrap()
@@ -2094,6 +3109,65 @@ impl cpu::Vcpu for KvmVcpu {
 
         Ok(state.into())
     }
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Get the current RISC-V 64-bit CPU state
+    ///
+    fn state(&self) -> cpu::Result<CpuState> {
+        let mut state = VcpuKvmState {
+            mp_state: self.get_mp_state()?.into(),
+            ..Default::default()
+        };
+        // Get core registers
+        state.core_regs = self.get_regs()?.into();
+
+        // Get non-core register
+        // Call KVM_GET_REG_LIST to get all registers available to the guest.
+        let mut sys_regs: Vec<kvm_bindings::kvm_one_reg> = Vec::new();
+        let reg_list = riscv_reg_list(&self.fd.lock().unwrap())?;
+
+        // At this point reg_list should contain:
+        // - core registers
+        // - config registers
+        // - timer registers
+        // - control and status registers
+        // - AIA control and status registers
+        // - floating point registers
+        // - vector registers
+        // - ISA extension registers
+        // - smstateen control and status registers
+        // - sbi_sta control and status registers.
+        //
+        // The register list contains the number of registers and their ids. We
+        // will be needing to call KVM_GET_ONE_REG on each id in order to save
+        // all of them. We carve out from the list the core registers which are
+        // represented in the kernel by `kvm_riscv_core` structure and for which
+        // we can calculate the id based on the offset in the structure.
+        let indices: Vec<u64> = reg_list
+            .into_iter()
+            .filter(|regid| is_non_core_register(*regid))
+            .collect();
+
+        // Now, for the rest of the registers left in the previously fetched
+        // register list, we are simply calling KVM_GET_ONE_REG.
+        for index in indices.iter() {
+            let mut bytes = [0_u8; 8];
+            self.fd
+                .lock()
+                .unwrap()
+                .get_one_reg(*index, &mut bytes)
+                .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
+            sys_regs.push(kvm_bindings::kvm_one_reg {
+                id: *index,
+                addr: u64::from_le_bytes(bytes),
+            });
+        }
+
+        state.non_core_regs = sys_regs;
+
+        Ok(state.into())
+    }
+
     #[cfg(target_arch = "x86_64")]
     ///
     /// Restore the previously saved CPU state
@@ -2183,9 +3257,45 @@ impl cpu::Vcpu for KvmVcpu {
     fn set_state(&self, state: &CpuState) -> cpu::Result<()> {
         let state: VcpuKvmState = state.clone().into();
         // Set core registers
-        self.set_regs(&state.core_regs)?;
+        self.set_regs(&state.core_regs.into())?;
         // Set system registers
         for reg in &state.sys_regs {
+            self.fd
+                .lock()
+                .unwrap()
+                .set_one_reg(reg.id, &reg.addr.to_le_bytes())
+                .map_err(|e| cpu::HypervisorCpuError::SetSysRegister(e.into()))?;
+        }
+
+        self.set_mp_state(state.mp_state.into())?;
+
+        Ok(())
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    ///
+    /// Restore the previously saved RISC-V 64-bit CPU state
+    ///
+    fn set_state(&self, state: &CpuState) -> cpu::Result<()> {
+        use kvm_bindings::{kvm_riscv_timer, KVM_REG_RISCV_TIMER, KVM_RISCV_TIMER_STATE_OFF};
+
+        let state_offset = offset_of!(kvm_riscv_timer, state);
+        let timer_state_id = riscv64_reg_id!(KVM_REG_RISCV_TIMER, state_offset);
+
+        let state: VcpuKvmState = state.clone().into();
+        // Set core registers
+        self.set_regs(&state.core_regs.into())?;
+        // Set system registers
+        for reg in &state.non_core_regs {
+            // KVM routes a write of `TIMER_REG(state)` to
+            // `kvm_riscv_vcpu_timer_cancel()`, which fails with -EINVAL unless a
+            // timer event is pending. The getter reports OFF whenever the timer
+            // has already expired, and a vCPU being restored into never has one
+            // armed, so replaying OFF can only fail. Skipping it leaves the
+            // timer disarmed, which is what OFF means; QEMU skips it too.
+            if reg.id == timer_state_id && reg.addr == u64::from(KVM_RISCV_TIMER_STATE_OFF) {
+                continue;
+            }
             self.fd
                 .lock()
                 .unwrap()

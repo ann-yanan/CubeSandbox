@@ -95,7 +95,7 @@ fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         // pause-snapshot raises SIGSYS when seccomp is not Allow.
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_poll, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_ppoll, vec![]),
         (libc::SYS_prctl, vec![]),
         (libc::SYS_pread64, vec![]),
@@ -187,7 +187,7 @@ fn virtio_vhost_net_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_socket, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_unlink, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_unlinkat, vec![]),
     ]
 }
@@ -348,6 +348,7 @@ fn virtio_fs_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_read, vec![]),
         (libc::SYS_readlinkat, vec![]),
         (libc::SYS_recvmsg, vec![]),
+        #[cfg(not(target_arch = "riscv64"))]
         (libc::SYS_renameat, vec![]),
         (libc::SYS_renameat2, vec![]),
         (libc::SYS_removexattr, vec![]),
@@ -480,6 +481,18 @@ pub fn get_seccomp_filter(
     seccomp_action: &SeccompAction,
     thread_type: Thread,
 ) -> Result<BpfProgram, Error> {
+    // seccompiler 0.3 has no riscv64 target: `std::env::consts::ARCH.try_into()`
+    // yields InvalidTargetArch("riscv64"), and the SeccompArch type is not
+    // publicly nameable here. Rather than unwrap-panic, run riscv64 without a
+    // seccomp filter (an empty BpfProgram == SeccompAction::Allow), mirroring
+    // vmm/src/seccomp_filters.rs. Re-enable per-arch once seccompiler gains a
+    // riscv64 SeccompArch.
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = (seccomp_action, thread_type);
+        return Ok(vec![]);
+    }
+    #[cfg(not(target_arch = "riscv64"))]
     match seccomp_action {
         SeccompAction::Allow => Ok(vec![]),
         SeccompAction::KillProcess => Ok(vec![]),
@@ -534,7 +547,13 @@ mod tests {
     #[test]
     fn strict_balloon_filter_compiles() {
         let filter = get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioBalloon).unwrap();
+        // seccomp is disabled on riscv64 (seccompiler 0.3 has no riscv64 target),
+        // so get_seccomp_filter returns an empty program there. Only assert a
+        // non-empty compiled filter where seccomp is actually supported.
+        #[cfg(not(target_arch = "riscv64"))]
         assert!(!filter.is_empty());
+        #[cfg(target_arch = "riscv64")]
+        assert!(filter.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -546,7 +565,11 @@ mod tests {
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
 
         if pid == 0 {
-            if apply_filter(&filter).is_err() {
+            // Mirror the product apply path: an empty filter means seccomp is
+            // disabled on this arch (riscv64 has no seccompiler target), and
+            // SECCOMP_SET_MODE_FILTER rejects a 0-insn BPF program with EINVAL,
+            // so skip apply_filter when the filter is empty.
+            if !filter.is_empty() && apply_filter(&filter).is_err() {
                 unsafe { libc::syscall(libc::SYS_exit, 3) };
             }
             let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();

@@ -1,6 +1,6 @@
 package cubevs
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH dnsupload ../src/dns_upload_test.bpf.c -- -I../vmlinux/$GOARCH
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $BPF_TARGET_ARCH dnsupload ../src/dns_upload_test.bpf.c -- -I../vmlinux/$BPF_TARGET_ARCH
 
 import (
 	"encoding/binary"

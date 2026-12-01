@@ -458,10 +458,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
 
 [[package]]
+name = "concat-idents"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f76990911f2267d837d9d0ad060aa63aaad170af40904b29461734c339030d4d"
+dependencies = [
+ "quote",
+ "syn 2.0.96",
+]
+
+[[package]]
 name = "containerd-shim"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24836eb753898c4269905ab2a2e9f193565f8ca9b3fbe5b7f21ce199da0376e9"
 dependencies = [
  "async-trait",
  "cgroups-rs",
@@ -504,7 +512,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "kvm-bindings",
  "lazy_static",
  "libc",
  "log",
@@ -515,6 +522,7 @@ dependencies = [
  "opentelemetry_sdk",
  "protobuf 3.7.2",
  "protoc",
+ "seccompiler",
  "serde",
  "serde_json",
  "time",
@@ -1290,6 +1298,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "byteorder",
+ "concat-idents",
  "iced-x86",
  "kvm-bindings",
  "kvm-ioctls",
@@ -1424,9 +1433,9 @@ dependencies = [
 
 [[package]]
 name = "kvm-bindings"
-version = "0.8.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a82e7e8725a39a0015e511a46cc1f7d90cecc180db1610c4d0d4339a9e48bd21"
+checksum = "fa4933174d0cc4b77b958578cd45784071cc5ae212c2d78fbd755aaaa6dfa71a"
 dependencies = [
  "serde",
  "vmm-sys-util",
@@ -1435,9 +1444,9 @@ dependencies = [
 
 [[package]]
 name = "kvm-ioctls"
-version = "0.17.0"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bedae2ca4a531bebe311abaf9691f5cc14eaa21475243caa2e39c43bb872947d"
+checksum = "e013ae7fcd2c6a8f384104d16afe7ea02969301ea2bb2a56e44b011ebc907cab"
 dependencies = [
  "bitflags 2.7.0",
  "kvm-bindings",
@@ -3256,12 +3265,12 @@ dependencies = [
 [[package]]
 name = "vfio-bindings"
 version = "0.4.0"
-source = "git+https://github.com/rust-vmm/vfio?rev=64171f3#64171f3da1af7926adf162ecf545cb05fb9243c9"
+source = "git+https://github.com/rust-vmm/vfio?rev=bdbb1cd486484faa23db48c82d51484e2ee43692#bdbb1cd486484faa23db48c82d51484e2ee43692"
 
 [[package]]
 name = "vfio-ioctls"
 version = "0.2.0"
-source = "git+https://github.com/rust-vmm/vfio?rev=64171f3#64171f3da1af7926adf162ecf545cb05fb9243c9"
+source = "git+https://github.com/rust-vmm/vfio?rev=bdbb1cd486484faa23db48c82d51484e2ee43692#bdbb1cd486484faa23db48c82d51484e2ee43692"
 dependencies = [
  "byteorder",
  "kvm-bindings",
@@ -3270,7 +3279,7 @@ dependencies = [
  "log",
  "thiserror 1.0.69",
  "vfio-bindings 0.4.0",
- "vm-memory 0.14.1",
+ "vm-memory 0.16.1",
  "vmm-sys-util",
 ]
 

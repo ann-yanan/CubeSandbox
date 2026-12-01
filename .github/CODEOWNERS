@@ -20,6 +20,7 @@
 
 # Shim: containerd shim
 /CubeShim/ @ls-ggg
+/third_party/containerd-shim/ @ls-ggg
 
 # agent: in-guest runtime
 /agent/ @ls-ggg
@@ -35,9 +36,10 @@
 # still covered by the owning module's rule above when paths overlap)
 /docs/ @fslongjin
 
-# ARM platform
+# Architecture-specific platform support
 *aarch64* @lkml-likexu
 *arm64* @lkml-likexu
+*riscv* @lkml-likexu
 
 # Deployment: one-click / k8s
 /deploy/one-click/ @fslongjin
