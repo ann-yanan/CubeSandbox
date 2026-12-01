@@ -29,13 +29,11 @@ serde_json = "=1.0.128"
 time = "=0.3.36"
 anyhow = { workspace = true }
 async-trait = {optional = true, version="=0.1.88"}
-cube-hypervisor = {path = "../../hypervisor", features = ["lib_support"]}
 lazy_static = "=1.5.0"
 libc = "=0.2.158"
 protobuf = "=3.7.2"
 chrono = "=0.4.38"
 uuid = { version = "1.0", features = ["v4"] }
-kvm-bindings = "=0.8.1"
 home = { workspace = true }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
@@ -43,3 +41,5 @@ http-body-util = "0.1"
 opentelemetry = { version = "=0.28.0", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "=0.28.0", default-features = false, features = ["trace", "rt-tokio"] }
 opentelemetry-otlp = { version = "=0.28.0", default-features = false, features = ["grpc-tonic", "trace"] }
+seccompiler = "0.3.0"
+cube-hypervisor = {path = "../../hypervisor", features = ["lib_support"]}

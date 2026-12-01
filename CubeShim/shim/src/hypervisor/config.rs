@@ -114,7 +114,10 @@ impl VmConfig {
             "audit=0".to_string(),
             "LANG=C".to_string(),
             "raid=noautodetect".to_string(),
-            "earlyprintk=ttyS0".to_string(),
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        params.push("earlyprintk=ttyS0".to_string());
+        params.extend([
             "agent.debug_console".to_string(),
             "agent.debug_console_vport=1026".to_string(),
             "mitigations=off".to_string(),
@@ -191,14 +194,8 @@ impl VmConfig {
         vc.fs = self.fss.clone();
         vc.pmem = self.pmems.clone();
 
-        let console = ConsoleConfig {
-            mode: ConsoleOutputMode::Tty,
-            ..Default::default()
-        };
-
-        //fixd in cube
-        vc.serial = console.clone();
-        vc.console = console;
+        vc.serial = self.serial.clone();
+        vc.console = self.console.clone();
         vc.sys_ctrl = true;
         if let Some(vs) = self.vsock.clone() {
             vc.vsock = Some(vs)
@@ -541,7 +538,10 @@ mod tests {
             "audit=0".to_string(),
             "LANG=C".to_string(),
             "raid=noautodetect".to_string(),
-            "earlyprintk=ttyS0".to_string(),
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        params.push("earlyprintk=ttyS0".to_string());
+        params.extend([
             "agent.debug_console".to_string(),
             "agent.debug_console_vport=1026".to_string(),
             "mitigations=off".to_string(),

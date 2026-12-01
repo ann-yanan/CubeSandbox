@@ -136,6 +136,7 @@ mod kvm {
     pub const KVM_SET_ONE_REG: u64 = 0x4010_aeac;
     pub const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46;
     pub const KVM_IRQFD: u64 = 0x4020_ae76;
+    pub const KVM_IRQ_LINE: u64 = 0x4008_ae61;
     pub const KVM_IOEVENTFD: u64 = 0x4040_ae79;
     pub const KVM_SET_VCPU_EVENTS: u64 = 0x4040_aea0;
     pub const KVM_ENABLE_CAP: u64 = 0x4068_aea3;
@@ -228,6 +229,7 @@ fn create_vmm_ioctl_seccomp_rule_common_kvm() -> Result<Vec<SeccompRule>, Backen
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_VCPU_MMAP_SIZE,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IOEVENTFD)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQFD)?],
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQ_LINE,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_RUN)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_MEMORY_ENCRYPT_OP)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_DEVICE_ATTR,)?],
@@ -396,6 +398,11 @@ fn create_vmm_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError>
     Ok(arch_rules)
 }
 
+#[cfg(all(target_arch = "riscv64", feature = "kvm"))]
+fn create_vmm_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError> {
+    create_vmm_ioctl_seccomp_rule_common(HypervisorType::Kvm)
+}
+
 #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
 fn create_vmm_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError> {
     const KVM_ARM_PREFERRED_TARGET: u64 = 0x8020_aeaf;
@@ -481,7 +488,7 @@ fn pty_foreground_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, Backend
         (libc::SYS_munmap, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_poll, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_ppoll, vec![]),
         (libc::SYS_read, vec![]),
         (libc::SYS_rt_sigaction, vec![]),
@@ -569,7 +576,7 @@ fn vmm_thread_rules(
         (libc::SYS_pipe2, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_poll, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_ppoll, vec![]),
         (libc::SYS_prctl, vec![]),
         (libc::SYS_pread64, vec![]),
@@ -581,7 +588,7 @@ fn vmm_thread_rules(
         (libc::SYS_readv, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_readlink, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_readlinkat, vec![]),
         (libc::SYS_recvfrom, vec![]),
         (libc::SYS_recvmsg, vec![]),
@@ -672,6 +679,7 @@ fn vmm_thread_rules(
         (libc::SYS_openat2, vec![]),
         (libc::SYS_open_by_handle_at, vec![]),
         (libc::SYS_pwritev2, vec![]),
+        #[cfg(not(target_arch = "riscv64"))]
         (libc::SYS_renameat, vec![]),
         (libc::SYS_renameat2, vec![]),
         (libc::SYS_removexattr, vec![]),
@@ -703,6 +711,7 @@ fn create_vcpu_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_CHECK_EXTENSION,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IOEVENTFD)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQFD,)?],
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_IRQ_LINE,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_DEVICE_ATTR,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_GSI_ROUTING,)?],
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION,)?],
@@ -807,7 +816,7 @@ fn vcpu_thread_rules(
         (libc::SYS_tkill, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_unlink, vec![]),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_unlinkat, vec![]),
         (libc::SYS_write, vec![]),
         (libc::SYS_writev, vec![]),
@@ -907,6 +916,17 @@ pub fn get_seccomp_filter(
     thread_type: Thread,
     hypervisor_type: HypervisorType,
 ) -> Result<BpfProgram, Error> {
+    // seccompiler 0.3 has no riscv64 target: `std::env::consts::ARCH.try_into()`
+    // yields InvalidTargetArch("riscv64"), and the SeccompArch type is not
+    // publicly nameable here. Rather than unwrap-panic the VMM at launch, run
+    // riscv64 without a seccomp filter (an empty BpfProgram == SeccompAction::
+    // Allow). Re-enable per-arch once seccompiler gains a riscv64 SeccompArch.
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = (seccomp_action, thread_type, hypervisor_type);
+        return Ok(vec![]);
+    }
+    #[cfg(not(target_arch = "riscv64"))]
     match seccomp_action {
         SeccompAction::Allow => Ok(vec![]),
         SeccompAction::Log => SeccompFilter::new(
@@ -973,7 +993,14 @@ mod tests {
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
 
         if pid == 0 {
-            if apply_filter(&parent_filter).is_err() || apply_filter(&child_filter).is_err() {
+            // Mirror the product apply path (vmm/src/lib.rs): an empty filter
+            // means seccomp is disabled on this arch (seccompiler 0.3 has no
+            // riscv64 target, so get_seccomp_filter returns an empty program
+            // there). SECCOMP_SET_MODE_FILTER rejects a 0-insn BPF program with
+            // EINVAL, so skip apply_filter when the filter is empty.
+            if (!parent_filter.is_empty() && apply_filter(&parent_filter).is_err())
+                || (!child_filter.is_empty() && apply_filter(&child_filter).is_err())
+            {
                 unsafe { libc::syscall(libc::SYS_exit, 3) };
             }
             let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();

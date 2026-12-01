@@ -1,0 +1,56 @@
+From 647440891600856f5e934a0ecc06a62f5bb31759 Mon Sep 17 00:00:00 2001
+From: Jun Sun <jsun@junsun.net>
+Date: Tue, 9 Jun 2026 11:39:21 -0700
+Subject: [PATCH] KVM: riscv: mirror VSTIMECMP into t->next_cycles in sstc path
+
+update_vstimecmp writes the new target to the hardware-visible VSTIMECMP
+CSR (via NACL shmem) but did not also update t->next_cycles. Between
+the SBI set_timer handler and the next guest entry, preemption can fire
+(at preempt_enable after sync_interrupts, or via schedule() in
+kvm_xfer_to_guest_mode_handle_work / kvm_riscv_check_vcpu_requests).
+When the vCPU is reloaded, kvm_arch_vcpu_load -> kvm_riscv_vcpu_timer_restore
+writes ncsr_write(VSTIMECMP, t->next_cycles), which clobbers the fresh
+shmem value with a stale t->next_cycles from a prior iteration. The
+guest then resumes with VSTIMECMP set to an old far-future value;
+hardware never asserts VSTIP; the guest's timer ISR never runs; boot
+wedges with riscv-timer counter frozen.
+
+Without the fix AOSP/cuttlefish stalls on K3 + crosvm: guest
+/proc/interrupts riscv-timer counter frozen indefinitely while
+/proc/uptime keeps climbing. With the fix AOSP/cuttlefish boots up fine.
+
+Mirror the value into t->next_cycles next to the ncsr_write, matching
+what kvm_riscv_vcpu_update_hrtimer already does for the non-sstc path.
+
+Backport to Linux 7.2: regenerate the hunk against v7.2 and retain its
+RV32 ULONG_MAX/high/low write sequence. The fix itself is unchanged.
+
+Fixes: 8f5cb44b1bae ("RISC-V: KVM: Support sstc extension")
+Link: https://lore.kernel.org/linux-riscv/20260609183921.42043-1-jsun@junsun.net
+Assisted-by: Qoder
+---
+ arch/riscv/kvm/vcpu_timer.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/riscv/kvm/vcpu_timer.c b/arch/riscv/kvm/vcpu_timer.c
+index ae53133..ef2915e 100644
+--- a/arch/riscv/kvm/vcpu_timer.c
++++ b/arch/riscv/kvm/vcpu_timer.c
+@@ -72,6 +72,15 @@ static int kvm_riscv_vcpu_timer_cancel(struct kvm_vcpu_timer *t)
+ 
+ static int kvm_riscv_vcpu_update_vstimecmp(struct kvm_vcpu *vcpu, u64 ncycles)
+ {
++	/*
++	 * Mirror kvm_riscv_vcpu_update_hrtimer (the non-sstc path):
++	 * update t->next_cycles, and then set hw CSR_VSTIMECMP.
++	 * Otherwise, a race condition with preemption can cause
++	 * CSR_VSTIMECMP to end up holding a stale value
++	 * (kvm_riscv_vcpu_timer_restore writes the old t->next_cycles
++	 * back into VSTIMECMP shmem on sched-in).
++	 */
++	vcpu->arch.timer.next_cycles = ncycles;
+ #if defined(CONFIG_32BIT)
+ 	ncsr_write(CSR_VSTIMECMP,  ULONG_MAX);
+ 	ncsr_write(CSR_VSTIMECMPH, ncycles >> 32);
+-- 
+2.34.1

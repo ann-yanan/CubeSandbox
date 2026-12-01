@@ -11,13 +11,7 @@ services:
       MYSQL_PASSWORD: "__MYSQL_PASSWORD__"
     ports:
       - "127.0.0.1:__MYSQL_PORT__:3306"
-    command:
-      - --default-authentication-plugin=mysql_native_password
-      - --skip-name-resolve
-      # --skip-log-bin prevents binlogs from filling the host disk(MYSQL_VOLUME ).
-      #  External instances are unaffected;
-      # keep binlog enabled there only if replication/PITR is needed.
-      - --skip-log-bin
+    command: __MYSQL_COMMAND__
     healthcheck:
       test:
         [

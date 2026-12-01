@@ -920,6 +920,8 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.IntFlag{Name: "probe", Usage: "enable HTTP GET probe on the specified port (e.g. --probe 9000); sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
 		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set"},
 		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
+		cli.IntFlag{Name: "probe-timeout-ms", Usage: "explicit overall probe timeout in milliseconds; overrides --probe-timeout when set. Raise on emulated/low-clock targets (riscv64 TCG, FPGA) where a guest service (e.g. the python code-interpreter on :49999) needs longer to start listening; only effective when --probe is set"},
+		cli.IntFlag{Name: "probe-request-timeout-ms", Value: 300, Usage: "timeout for each HTTP readiness request in ms (default 300); raise on emulated targets where a listening service may respond slowly; only effective when --probe is set"},
 		cli.IntFlag{Name: "cpu", Value: 2000, Usage: "CPU millicores for the template container (default: 2000, i.e. 2 cores)"},
 		cli.IntFlag{Name: "memory", Value: 2000, Usage: "Memory for the template container in MB (default: 2000 MB)"},
 		cli.BoolTFlag{Name: "with-cube-ca", Usage: "bake the CubeEgress root CA at /etc/cube/ca/cube-root-ca.crt into the template rootfs so sandboxes trust CubeEgress's MITM. Pass --with-cube-ca=false to skip (default: true)"},
@@ -1790,16 +1792,32 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 	}
 	if probePort > 0 {
+		// Overall readiness budget. --probe-timeout (duration) is the primary knob;
+		// --probe-timeout-ms (int) is an explicit millisecond override kept for the
+		// riscv64 emulated / low-clock control-plane CI (TCG nested-KVM, FPGA), which
+		// cold-boots a guest whose interpreter-backed service (e.g. the python
+		// code-interpreter on :49999) starts far more slowly than the 30s default.
 		timeoutMs := probeTimeout.Milliseconds()
+		if c.IsSet("probe-timeout-ms") {
+			timeoutMs = int64(c.Int("probe-timeout-ms"))
+		}
 		if timeoutMs <= 0 {
-			return nil, fmt.Errorf("invalid probe-timeout %s: must be at least 1ms", probeTimeout)
+			return nil, fmt.Errorf("invalid probe timeout: must be at least 1ms")
 		}
 		if timeoutMs > math.MaxInt32 {
-			return nil, fmt.Errorf("invalid probe-timeout %s: must not exceed %dms", probeTimeout, math.MaxInt32)
+			return nil, fmt.Errorf("invalid probe timeout: must not exceed %dms", math.MaxInt32)
 		}
 		probePath := c.String("probe-path")
 		if probePath == "" {
 			probePath = "/health"
+		}
+		// Per-request HTTP timeout. Defaults to 300ms; the riscv64 CI raises it via
+		// --probe-request-timeout-ms for slow emulated responders.
+		probeRequestTimeoutMs := int32(300)
+		if c.IsSet("probe-request-timeout-ms") {
+			if v := c.Int("probe-request-timeout-ms"); v > 0 {
+				probeRequestTimeoutMs = int32(v)
+			}
 		}
 		host := ""
 		// FailureThreshold bounds the overall budget: the probe gives up after
@@ -1818,7 +1836,7 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 			PeriodMs:         probePeriodMs,
 			FailureThreshold: int32((timeoutMs + int64(probePeriodMs) - 1) / int64(probePeriodMs)),
 			SuccessThreshold: 1,
-			ProbeTimeoutMs:   300,
+			ProbeTimeoutMs:   probeRequestTimeoutMs,
 		}
 	}
 	if user != "" {
