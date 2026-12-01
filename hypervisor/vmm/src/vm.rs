@@ -1102,7 +1102,7 @@ impl Vm {
     #[cfg(target_arch = "riscv64")]
     fn load_kernel(
         firmware: Option<File>,
-        kernel: Option<File>,
+        kernel: Option<(File, &std::path::Path)>,
         memory_manager: Arc<Mutex<MemoryManager>>,
     ) -> Result<EntryPoint> {
         let guest_memory = memory_manager.lock().as_ref().unwrap().guest_memory();
@@ -1110,7 +1110,10 @@ impl Vm {
         let alignment = 0x20_0000;
         let aligned_kernel_addr = (arch::layout::KERNEL_START.0 + alignment - 1) & !(alignment - 1);
         let entry_addr = match (firmware, kernel) {
-            (None, Some(mut kernel)) => match linux_loader::loader::pe::PE::load(
+            // The kernel path is carried alongside the File to match the aarch64
+            // load_kernel convention; riscv64 PE-loads from the File and does not
+            // need the path.
+            (None, Some((mut kernel, _kernel_path))) => match linux_loader::loader::pe::PE::load(
                 mem.deref(),
                 Some(GuestAddress(aligned_kernel_addr)),
                 &mut kernel,
