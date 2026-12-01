@@ -129,12 +129,12 @@ jobs:
           # Same toolchain set as riscv64-snapshot-integration.yml (see that
           # workflow's header for why qemu comes from a source build below).
           sudo apt-get install -y \
-            qemu-utils qemu-user-static binfmt-support cloud-image-utils mtools e2fsprogs \
+            qemu-utils qemu-user-binfmt binfmt-support cloud-image-utils mtools e2fsprogs \
             openssh-client btrfs-progs \
             gcc-riscv64-linux-gnu build-essential bc bison flex libelf-dev \
             libssl-dev libncurses-dev dwarves cpio kmod rsync xz-utils patch
           riscv64-linux-gnu-gcc --version
-          # qemu-user-static + binfmt-support register binfmt_misc so this x86_64
+          # qemu-user-binfmt + binfmt-support register binfmt_misc so this x86_64
           # runner can execute the cross-built riscv64 ELF at build time
           # (cube-agent / containerd-shim --print-capabilities in
           # build-agent-ext4.sh and build-vm-assets.sh). qemu-system still comes
