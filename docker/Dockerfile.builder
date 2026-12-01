@@ -278,7 +278,7 @@ RUN mkdir -p "${CARGO_HOME}" /root/.cargo \
 
 RUN . /etc/buildenv \
     && tmp_dir="$(mktemp -d)" \
-    && wget -q "https://github.com/seccomp/libseccomp/releases/download/v${LIBSECCOMP_VERSION}/libseccomp-${LIBSECCOMP_VERSION}.tar.gz" -O "${tmp_dir}/libseccomp.tgz" \
+    && curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 "https://github.com/seccomp/libseccomp/releases/download/v${LIBSECCOMP_VERSION}/libseccomp-${LIBSECCOMP_VERSION}.tar.gz" -o "${tmp_dir}/libseccomp.tgz" \
     && tar -xzf "${tmp_dir}/libseccomp.tgz" -C "${tmp_dir}" --strip-components=1 \
     && cd "${tmp_dir}" \
     && CC=musl-gcc ./configure --host=${TARGET_UNAME_ARCH}-linux-musl CPPFLAGS="-I/usr/include/${TARGET_UNAME_ARCH}-linux-musl -idirafter /usr/include -idirafter /usr/include/${TARGET_UNAME_ARCH}-linux-gnu" CFLAGS="-O2 -I/usr/include/${TARGET_UNAME_ARCH}-linux-musl -idirafter /usr/include -idirafter /usr/include/${TARGET_UNAME_ARCH}-linux-gnu" --disable-shared --enable-static --prefix=/usr/local/lib64/libseccomp \
@@ -289,7 +289,7 @@ RUN . /etc/buildenv \
 RUN set -eux; \
     if [ "${ENABLE_RISCV64_CROSS}" = 1 ]; then \
         tmp_dir="$(mktemp -d)"; \
-        wget -q "https://github.com/seccomp/libseccomp/releases/download/v${LIBSECCOMP_VERSION}/libseccomp-${LIBSECCOMP_VERSION}.tar.gz" -O "${tmp_dir}/libseccomp.tgz"; \
+        curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 "https://github.com/seccomp/libseccomp/releases/download/v${LIBSECCOMP_VERSION}/libseccomp-${LIBSECCOMP_VERSION}.tar.gz" -o "${tmp_dir}/libseccomp.tgz"; \
         tar -xzf "${tmp_dir}/libseccomp.tgz" -C "${tmp_dir}" --strip-components=1; \
         cd "${tmp_dir}"; \
         CC=riscv64-linux-musl-gcc ./configure --host=riscv64-linux-musl --disable-shared --enable-static --prefix=/usr/local/riscv64-linux-musl/libseccomp; \
@@ -297,7 +297,7 @@ RUN set -eux; \
         make install; \
         rm -rf "${tmp_dir}"; \
         tmp_dir="$(mktemp -d)"; \
-        curl -fsSL "https://people.redhat.com/sgrubb/libcap-ng/libcap-ng-${LIBCAP_NG_VERSION}.tar.gz" -o "${tmp_dir}/libcap-ng.tgz"; \
+        curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 "https://people.redhat.com/sgrubb/libcap-ng/libcap-ng-${LIBCAP_NG_VERSION}.tar.gz" -o "${tmp_dir}/libcap-ng.tgz"; \
         echo "${LIBCAP_NG_SHA256}  ${tmp_dir}/libcap-ng.tgz" | sha256sum -c -; \
         tar -xzf "${tmp_dir}/libcap-ng.tgz" -C "${tmp_dir}" --strip-components=1; \
         cd "${tmp_dir}"; \
